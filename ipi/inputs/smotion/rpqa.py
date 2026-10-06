@@ -35,7 +35,37 @@ class InputRPQA(InputDictionary):
     system's own <motion>, typically a <multi> of <dynamics> and <qkin_ramp>.
     """
 
+    attribs = {
+        "mode": (
+            InputAttribute,
+            {
+                "dtype": str,
+                "default": "energy",
+                "options": ["energy", "enthalpy"],
+                "help": "What the replicas compete on at a pinning event. 'energy': every "
+                "bead is relaxed at fixed cell and the one with the lowest potential "
+                "energy is pinned. 'enthalpy': every bead is relaxed in a cell of its "
+                "own at the given pressure (needs <optimizer mode='vc_lbfgs'> or "
+                "'vc_cg_rp'), the one with the lowest enthalpy U + PV is pinned, its "
+                "relaxed cell becomes the cell of the whole system, and the other "
+                "replicas are scaled into it, keeping their fractional coordinates. "
+                "The dynamics between events runs at fixed cell in both modes.",
+            },
+        )
+    }
+
     fields = {
+        "pressure": (
+            InputValue,
+            {
+                "dtype": float,
+                "default": 0.0,
+                "dimension": "pressure",
+                "help": "The external pressure at which the replicas are relaxed and "
+                "compared in enthalpy mode. Overrides the optimizer's <pressure>; "
+                "ignored in energy mode.",
+            },
+        ),
         "pinning_interval": (
             InputValue,
             {
@@ -112,6 +142,8 @@ class InputRPQA(InputDictionary):
     def store(self, rpqa):
         if rpqa == {}:
             return
+        self.mode.store(rpqa.rpqa_mode)
+        self.pressure.store(rpqa.pressure)
         self.pinning_interval.store(rpqa.pinning_interval)
         self.start_step.store(rpqa.start_step)
         self.max_relax_steps.store(rpqa.max_relax_steps)
@@ -125,4 +157,5 @@ class InputRPQA(InputDictionary):
 
     def fetch(self):
         rv = super(InputRPQA, self).fetch()
+        rv["mode"] = self.mode.fetch()
         return rv
