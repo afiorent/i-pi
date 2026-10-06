@@ -1391,6 +1391,7 @@ class VCOptimizer(DummyOptimizer):
                 self.pressure,
                 self.ecf,
                 hydrostatic=self.hydrostatic,
+                logF=geop.x_vc[b, -9:].reshape(3, 3) / self.ecf,
             ).flatten()
         return g
 

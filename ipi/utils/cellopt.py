@@ -24,8 +24,6 @@ generalized coordinates, and the bead positions and cell are derived from them.
 # i-PI Copyright (C) 2014-2025 i-PI developers
 # See the "licenses" directory for full license information.
 
-from itertools import product
-
 import numpy as np
 
 __all__ = [
@@ -118,7 +116,7 @@ def symmetric_virial(vir):
     return np.triu(vir) + np.triu(vir, 1).T
 
 
-def frechet_forces(f, vir, h, h0, pressure, ecf, hydrostatic=False):
+def frechet_forces(f, vir, h, h0, pressure, ecf, hydrostatic=False, logF=None):
     """Generalized forces, minus the gradient of U + P V.
 
     Args:
@@ -130,6 +128,9 @@ def frechet_forces(f, vir, h, h0, pressure, ecf, hydrostatic=False):
         ecf: scale factor of the cell coordinates.
         hydrostatic: if True, keep only the isotropic part of the cell force,
             so the cell changes shape only through the atomic coordinates.
+        logF: log of the deformation gradient, if the caller has it (it is
+            the cell block of the coordinates divided by ecf); computed with
+            logm otherwise.
 
     Returns:
         The (N+3, 3) generalized forces.
@@ -143,16 +144,15 @@ def frechet_forces(f, vir, h, h0, pressure, ecf, hydrostatic=False):
         virial = np.eye(3) * np.trace(virial) / 3.0
 
     F = h @ np.linalg.inv(h0)
-    logF = np.real(logm(F))
+    if logF is None:
+        logF = np.real(logm(F))
     # gradient with respect to F itself, as in UnitCellFilter
     ucf_grad = virial @ np.linalg.inv(F.T)
-    # chain rule through F = expm(logF), one direction at a time
-    cell_force = np.zeros((3, 3))
-    for mu, nu in product(range(3), repeat=2):
-        direction = np.zeros((3, 3))
-        direction[mu, nu] = 1.0
-        dexp = expm_frechet(logF, direction, compute_expm=False)
-        cell_force[mu, nu] = np.sum(dexp * ucf_grad)
+    # Chain rule through F = expm(logF). ASE contracts the Frechet derivative
+    # with ucf_grad one direction E_mn at a time (nine expm_frechet calls);
+    # since <Dexp(L)[E], G> = <E, Dexp(L^T)[G]>, all nine components come out
+    # of a single call at L^T in the direction G.
+    cell_force = expm_frechet(logF.T, ucf_grad, compute_expm=False)
 
     g = np.zeros((len(f) + 3, 3))
     g[:-3] = f @ F
