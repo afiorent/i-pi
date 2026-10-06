@@ -1958,7 +1958,8 @@ class Properties:
         for b in range(self.beads.nbeads):
             for i in range(3):
                 for j in range(i, 3):
-                    kst[i, j] -= np.dot(q[b, i:na3:3] - qc[i:na3:3], fall[b, j:na3:3])
+                    # force index first, see Barostat.kstress_mts
+                    kst[i, j] -= np.dot(fall[b, i:na3:3], q[b, j:na3:3] - qc[j:na3:3])
 
         # return the CV estimator MULTIPLIED BY NBEADS -- again for consistency with the virial, kstress_MD, etc...
         for i in range(3):
@@ -1987,7 +1988,8 @@ class Properties:
         for b in range(self.beads.nbeads):
             for i in range(3):
                 for j in range(i, 3):
-                    kst[i, j] -= np.dot(q[b, i:na3:3] - qc[i:na3:3], fall[b, j:na3:3])
+                    # force index first, see Barostat.kstress_mts
+                    kst[i, j] -= np.dot(fall[b, i:na3:3], q[b, j:na3:3] - qc[j:na3:3])
 
         # return the CV estimator MULTIPLIED BY NBEADS -- again for consistency with the virial, kstress_MD, etc...
         for i in range(3):
