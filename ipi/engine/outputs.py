@@ -631,13 +631,17 @@ class TrajectoryOutput(BaseOutput):
             fatom = Atoms(self.system.beads.natoms)
             fatom.names[:] = self.system.beads.names
             fatom.q[:] = data[b]
+            # with per-bead cells, a bead's frame carries that bead's own box
+            bead_cells = getattr(self.system, "bead_cells", None)
+            hcell = self.system.cell.h if bead_cells is None else bead_cells[b].h
         else:
             fatom = Atoms(self.system.beads.natoms)
             fatom.names[:] = self.system.beads.names
             fatom.q[:] = data
+            hcell = self.system.cell.h
 
         fcell = Cell()
-        fcell.h = self.system.cell.h
+        fcell.h = hcell
 
         if units == "":
             units = "automatic"

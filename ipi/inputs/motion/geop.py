@@ -46,7 +46,14 @@ class InputGeop(InputDictionary):
             {
                 "dtype": str,
                 "default": "lbfgs",
-                "help": "The geometry optimization algorithm to be used",
+                "help": """The geometry optimization algorithm to be used.
+                    'vc_lbfgs' relaxes the atoms and the cell together under the external
+                    'pressure', with each bead relaxing its own cell independently (no
+                    ring-polymer springs). It follows ASE's LBFGS on a FrechetCellFilter,
+                    and stops when the largest generalized force is below the force
+                    tolerance (the energy and position tolerances are not used).
+                    'vc_cg_rp' does the same with the per-bead conjugate gradient of
+                    'cg_rp', its trial step capped by maxstep_vc.""",
                 "options": [
                     "sd",
                     "cg",
@@ -55,6 +62,8 @@ class InputGeop(InputDictionary):
                     "bfgstrm",
                     "lbfgs",
                     "damped_bfgs",
+                    "vc_lbfgs",
+                    "vc_cg_rp",
                 ],
             },
         )
@@ -122,7 +131,72 @@ class InputGeop(InputDictionary):
                 "help": "The number of past vectors to store for L-BFGS.",
             },
         ),
+        "pressure": (
+            InputValue,
+            {
+                "dtype": float,
+                "default": 0.0,
+                "help": "The external hydrostatic pressure for variable-cell optimization (vc_lbfgs, vc_cg_rp). Each bead minimizes U + pressure * V.",
+                "dimension": "pressure",
+            },
+        ),
+        "exp_cell_factor": (
+            InputValue,
+            {
+                "dtype": float,
+                "default": 0.0,
+                "help": """Scale of the cell coordinates in vc_lbfgs and vc_cg_rp, which are exp_cell_factor * log(F) for the
+                    deformation gradient F. A larger value makes the cell stiffer relative to the atoms. The
+                    default (0) means the number of atoms times one angstrom, which is ASE's default for
+                    FrechetCellFilter in ASE's units.""",
+                "dimension": "length",
+            },
+        ),
+        "hydrostatic_strain": (
+            InputValue,
+            {
+                "dtype": bool,
+                "default": False,
+                "help": "In vc_lbfgs and vc_cg_rp, keep only the isotropic part of the cell force, so the cell is only scaled and keeps its shape.",
+            },
+        ),
+        "maxstep_vc": (
+            InputValue,
+            {
+                "dtype": float,
+                "default": 0.0,
+                "help": "Largest displacement of any atom or cell row in one vc_lbfgs step, and largest trial step (norm over all coordinates of a bead) of the vc_cg_rp line search. The default (0) means 0.2 angstrom, as in ASE.",
+                "dimension": "length",
+            },
+        ),
+        "alpha_vc": (
+            InputValue,
+            {
+                "dtype": float,
+                "default": 0.0,
+                "help": "Curvature of the initial Hessian of vc_lbfgs, whose inverse is 1/alpha_vc. The default (0) means 70 eV/A^2, as in ASE.",
+                "dimension": "hessian",
+            },
+        ),
         # re-start parameters, estimate hessian, etc.
+        "x_vc": (
+            InputArray,
+            {
+                "dtype": float,
+                "default": input_default(factory=np.zeros, args=(0,)),
+                "help": "The generalized coordinates (atoms and cell) of each bead in vc_lbfgs and vc_cg_rp.",
+                "dimension": "length",
+            },
+        ),
+        "ref_cells_vc": (
+            InputArray,
+            {
+                "dtype": float,
+                "default": input_default(factory=np.zeros, args=(0,)),
+                "help": "The reference cell of each bead in vc_lbfgs and vc_cg_rp, from which the cell deformation is measured.",
+                "dimension": "length",
+            },
+        ),
         "old_pos": (
             InputArray,
             {
@@ -241,6 +315,29 @@ class InputGeop(InputDictionary):
             self.old_direction.store(geop.d)
             self.ls_options.store(geop.ls_options)
             self.old_force.store(geop.old_f)
+        elif geop.mode == "vc_lbfgs":
+            self.pressure.store(geop.pressure)
+            self.exp_cell_factor.store(geop.exp_cell_factor)
+            self.hydrostatic_strain.store(geop.hydrostatic_strain)
+            self.maxstep_vc.store(geop.maxstep_vc)
+            self.alpha_vc.store(geop.alpha_vc)
+            self.corrections_lbfgs.store(geop.corrections)
+            self.x_vc.store(geop.x_vc)
+            self.ref_cells_vc.store(geop.ref_cells_vc)
+            self.old_pos.store(geop.old_x)
+            self.old_force.store(geop.old_f)
+            self.qlist_lbfgs.store(geop.qlist)
+            self.glist_lbfgs.store(geop.glist)
+        elif geop.mode == "vc_cg_rp":
+            self.pressure.store(geop.pressure)
+            self.exp_cell_factor.store(geop.exp_cell_factor)
+            self.hydrostatic_strain.store(geop.hydrostatic_strain)
+            self.maxstep_vc.store(geop.maxstep_vc)
+            self.ls_options.store(geop.ls_options)
+            self.x_vc.store(geop.x_vc)
+            self.ref_cells_vc.store(geop.ref_cells_vc)
+            self.old_force.store(geop.old_f)
+            self.old_direction.store(geop.d)
         if geop.mode == "damped_bfgs":
             self.old_direction.store(geop.d)
             self.invhessian_bfgs.store(geop.invhessian)

@@ -337,10 +337,22 @@ class ForceComponent:
 
         Args:
            beads: Beads object from which the bead positions are taken.
-           cell: Cell object from which the system box is taken.
+           cell: Cell object from which the system box is taken, or a list
+              with one Cell per bead when each replica has its own box
+              (variable-cell optimization of independent beads).
            fflist: A list of forcefield objects to use to calculate the potential,
               forces and virial for each replica.
         """
+
+        if isinstance(cell, (list, tuple)):
+            if len(cell) != self.nbeads:
+                raise ValueError(
+                    "Binding a ForceComponent with %d beads to %d per-bead cells"
+                    % (self.nbeads, len(cell))
+                )
+            cells = list(cell)
+        else:
+            cells = [cell] * self.nbeads
 
         # stores a copy of the number of atoms and of beads
         self.natoms = beads.natoms
@@ -364,7 +376,7 @@ class ForceComponent:
         self.beads = beads
         for b in range(self.nbeads):
             new_force = ForceBead()
-            new_force.bind(beads[b], cell, self.ff, output_maker=output_maker)
+            new_force.bind(beads[b], cells[b], self.ff, output_maker=output_maker)
             self._forces.append(new_force)
 
         # f is a big array which assembles the forces on individual beads
@@ -735,6 +747,7 @@ class Forces:
         self.dforces = None
         self.dbeads = None
         self.dcell = None
+        self.bead_cells = None
 
     def add_component(self, nbeads, nrpc, nforces):
         self.mrpc.append(nrpc)
@@ -746,7 +759,16 @@ class Forces:
         self._virs.add_dependency(nforces._virs)
         self._extras.add_dependency(nforces._extras)
 
-    def bind(self, beads, cell, fcomponents, fflist, open_paths, output_maker):
+    def bind(
+        self,
+        beads,
+        cell,
+        fcomponents,
+        fflist,
+        open_paths,
+        output_maker,
+        bead_cells=None,
+    ):
         """Binds beads, cell and forces to the forcefield.
 
 
@@ -762,12 +784,21 @@ class Forces:
               names and parameters of forcefields that are active for a certain
               system. fflist contains the overall list of force providers,
               and one typically has just one per force kind.
+           bead_cells: An optional list of one Cell per bead. When given, each
+              replica is evaluated in its own box rather than in `cell`, which
+              then only serves as the system's reference cell. Not compatible
+              with ring-polymer contraction.
         """
 
         self.natoms = beads.natoms
         self.nbeads = beads.nbeads
         self.beads = beads
         self.cell = cell
+        if bead_cells is not None and len(bead_cells) != beads.nbeads:
+            raise ValueError(
+                "Got %d per-bead cells for %d beads" % (len(bead_cells), beads.nbeads)
+            )
+        self.bead_cells = bead_cells
         self.bound = True
         self.nforces = len(fcomponents)
 
@@ -820,7 +851,15 @@ class Forces:
             beads._q.add_dependant(newbeads._q)
 
             # now we create a new forcecomponent which is bound to newbeads!
-            newforce.bind(newbeads, cell, fflist, output_maker=self.output_maker)
+            if bead_cells is None:
+                newcell = cell
+            elif newb == beads.nbeads:
+                newcell = bead_cells
+            else:
+                raise NotImplementedError(
+                    "Per-bead cells cannot be combined with ring-polymer contraction"
+                )
+            newforce.bind(newbeads, newcell, fflist, output_maker=self.output_maker)
 
             # adds information we will later need to the appropriate lists.
             self.mbeads.append(newbeads)
@@ -996,7 +1035,7 @@ class Forces:
             self._pots.add_dependency(fc._weight)
             self._virs.add_dependency(fc._weight)
 
-    def clone(self, beads, cell):
+    def clone(self, beads, cell, bead_cells=None):
         """Duplicates the force object, so that it can be used to compute forces
         using the same forcefields, but with a separate beads and cell object
         (that can e.g. be created by cloning existing beads and cell objects).
@@ -1008,6 +1047,7 @@ class Forces:
         Args:
            beads: Beads object that the clone should be bound to
            cell: Cell object that the clone should be bound to
+           bead_cells: Optional list of one Cell per bead, see bind()
 
         Returns: The copy of the Forces object
         """
@@ -1027,7 +1067,13 @@ class Forces:
         nbeads = beads
         ncell = cell
         nforce.bind(
-            nbeads, ncell, self.fcomp, self.ff, self.open_paths, self.output_maker
+            nbeads,
+            ncell,
+            self.fcomp,
+            self.ff,
+            self.open_paths,
+            self.output_maker,
+            bead_cells=bead_cells,
         )
         return nforce
 

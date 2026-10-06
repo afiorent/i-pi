@@ -25,6 +25,14 @@ from ipi.utils.mintools import (
     Damped_BFGS,
 )
 from ipi.utils.messages import verbosity, info
+from ipi.utils.units import unit_to_internal
+from ipi.utils.cellopt import (
+    cart_to_frechet,
+    frechet_to_cart,
+    frechet_forces,
+    symmetric_virial,
+    to_upper_triangular,
+)
 
 __all__ = ["GeopMotion"]
 
@@ -75,6 +83,13 @@ class GeopMotion(Motion):
         scale_lbfgs=1,
         qlist_lbfgs=np.zeros(0, float),
         glist_lbfgs=np.zeros(0, float),
+        pressure=0.0,
+        exp_cell_factor=0.0,
+        hydrostatic_strain=False,
+        maxstep_vc=0.0,
+        alpha_vc=0.0,
+        x_vc=np.zeros(0, float),
+        ref_cells_vc=np.zeros(0, float),
     ):
         """Initialises GeopMotion.
 
@@ -127,6 +142,24 @@ class GeopMotion(Motion):
         elif self.mode == "damped_bfgs":
             self.invhessian = invhessian_bfgs
             self.optimizer = Damped_BFGSOptimizer()
+        elif self.mode in ["vc_lbfgs", "vc_cg_rp"]:
+            self.corrections = corrections_lbfgs
+            self.qlist = qlist_lbfgs
+            self.glist = glist_lbfgs
+            self.pressure = pressure
+            self.exp_cell_factor = exp_cell_factor
+            self.hydrostatic_strain = hydrostatic_strain
+            self.maxstep_vc = maxstep_vc
+            self.alpha_vc = alpha_vc
+            self.x_vc = x_vc
+            self.ref_cells_vc = ref_cells_vc
+            # each bead relaxes its own box, which the system has to create
+            # before the forces are bound (see System.bind)
+            self.needs_bead_cells = True
+            if self.mode == "vc_lbfgs":
+                self.optimizer = VCLBFGSOptimizer()
+            else:
+                self.optimizer = VCCGRPOptimizer()
         else:
             self.optimizer = DummyOptimizer()
 
@@ -156,6 +189,8 @@ class GeopMotion(Motion):
             # then failed to re-parse from a checkpoint.
             self.qlist *= 0.0
             self.glist *= 0.0
+        # vc_lbfgs keeps all of its state in the optimizer, and its reset()
+        # above already started a fresh relaxation from the current structure
 
     def bind(self, ens, beads, nm, cell, bforce, prng, omaker):
         """Binds beads, cell, bforce and prng to GeopMotion
@@ -1208,3 +1243,409 @@ class CGRPOptimizer(DummyOptimizer):
             ),
             verbosity.medium,
         )
+
+
+class VCOptimizer(DummyOptimizer):
+    """Common machinery of the variable-cell optimizers, which relax each bead
+    and its own cell under an external hydrostatic pressure.
+
+    Every bead minimizes its own enthalpy H = U + P V; the ring-polymer
+    springs play no role, as in the other geometry optimizers. Atoms and cell
+    are relaxed together in the generalized coordinates of ASE's
+    FrechetCellFilter (see ipi/utils/cellopt.py). Each bead has its own cell,
+    and all beads are evaluated in one batched force call. A bead is
+    converged, and frozen, once its largest generalized force (atom forces and
+    cell forces, as 3-vectors) is below the force tolerance; the energy and
+    position tolerances are not used, like in ASE.
+
+    The optimizer state is the generalized coordinates, not the beads: bead
+    positions and cells are rotated into i-PI's upper-triangular frame for the
+    force evaluation, and that rotation must not leak back into the
+    deformation gradient. It is therefore checkpointed explicitly (x_vc and
+    ref_cells_vc), together with whatever state the subclass keeps.
+    """
+
+    # restart arrays of the subclass beyond x_vc and ref_cells_vc, as
+    # (attribute of GeopMotion, shape in units of (nbeads, ndof, memory))
+    restart_arrays = []
+
+    def bind(self, geop):
+        # DummyOptimizer.bind resizes the restart arrays to the size of the
+        # beads, which does not fit the extra cell coordinates; only the plain
+        # attributes are taken from it here
+        self.beads = geop.beads
+        self.cell = geop.cell
+        self.forces = geop.forces
+        self.fixcom = geop.fixcom
+        self.fixatoms_dof = geop.fixatoms_dof
+        self.mode = geop.mode
+        self.tolerances = geop.tolerances
+        self.geop = geop
+
+        if len(self.fixatoms_dof) > 0:
+            raise ValueError("fixatoms is not supported by the variable-cell optimizer")
+        self.bead_cells = self.forces.bead_cells
+        if self.bead_cells is None:
+            raise ValueError(
+                "The variable-cell optimizer needs one cell per bead, but the "
+                "system did not create them"
+            )
+
+        self.nbeads = self.beads.nbeads
+        self.natoms = self.beads.natoms
+        self.ndof = 3 * (self.natoms + 3)
+        self.pressure = geop.pressure
+        self.hydrostatic = geop.hydrostatic_strain
+
+        # the defaults are those of ASE (exp_cell_factor = number of atoms,
+        # maxstep = 0.2 A), with ASE's unit of length, the angstrom, carried
+        # into the cell coordinates so that the scales of atoms and cell match
+        # those of an ASE run
+        angstrom = unit_to_internal("length", "angstrom", 1.0)
+        self.ecf = geop.exp_cell_factor
+        if self.ecf <= 0.0:
+            self.ecf = self.natoms * angstrom
+        self.maxstep = geop.maxstep_vc
+        if self.maxstep <= 0.0:
+            self.maxstep = 0.2 * angstrom
+
+    def restore_or_reset(self):
+        """Starts from the checkpointed state if there is one, or afresh."""
+        geop = self.geop
+        if geop.x_vc.size == 0:
+            self.reset()
+            return
+        nb, nd = self.nbeads, self.ndof
+        # the arrays come back flattened from the checkpoint
+        for name, shape in [
+            ("x_vc", (nb, nd)),
+            ("ref_cells_vc", (nb, 3, 3)),
+        ] + [(name, shape(nb, nd)) for name, shape in self.restart_arrays]:
+            arr = getattr(geop, name)
+            if arr.size != np.prod(shape):
+                raise ValueError(
+                    "Restart array %s of the variable-cell optimizer has "
+                    "size %d, expected %d" % (name, arr.size, np.prod(shape))
+                )
+            setattr(geop, name, np.asarray(arr, float).reshape(shape).copy())
+        self.converged = False
+        self.active = np.ones(nb, dtype=bool)
+        self._set_structures()
+
+    def reset(self):
+        """Starts a fresh relaxation from the current beads and bead cells.
+
+        The current cells become the reference cells (F = 1), the converged
+        mask is cleared, and the subclass state is zeroed.
+        """
+        super(VCOptimizer, self).reset()
+        geop = self.geop
+        nb, nd = self.nbeads, self.ndof
+
+        geop.ref_cells_vc = np.array([dstrip(c.h).copy() for c in self.bead_cells])
+        q = dstrip(self.beads.q).reshape(nb, self.natoms, 3)
+        geop.x_vc = np.array(
+            [
+                cart_to_frechet(
+                    q[b], geop.ref_cells_vc[b], geop.ref_cells_vc[b], self.ecf
+                )
+                for b in range(nb)
+            ]
+        ).reshape(nb, nd)
+        for name, shape in self.restart_arrays:
+            setattr(geop, name, np.zeros(shape(nb, nd)))
+        self.active = np.ones(nb, dtype=bool)
+        self._set_structures()
+
+    def _set_structures(self):
+        """Puts the structures described by x_vc into the beads and cells."""
+        geop = self.geop
+        q_all = np.zeros((self.nbeads, 3 * self.natoms))
+        self.F = np.zeros((self.nbeads, 3, 3))
+        self.R = np.zeros((self.nbeads, 3, 3))
+        for b in range(self.nbeads):
+            x = geop.x_vc[b].reshape(self.natoms + 3, 3)
+            q, h, self.F[b] = frechet_to_cart(x, geop.ref_cells_vc[b], self.ecf)
+            h_ut, q_ut, self.R[b] = to_upper_triangular(h, q)
+            self.bead_cells[b].h = h_ut
+            q_all[b] = q_ut.flatten()
+        self.beads.q = q_all
+
+    def generalized_forces(self):
+        """Generalized forces of every bead, minus the enthalpy gradient."""
+        geop = self.geop
+        f_all = dstrip(self.forces.f).reshape(self.nbeads, self.natoms, 3)
+        virs = dstrip(self.forces.virs)
+        g = np.zeros((self.nbeads, self.ndof))
+        for b in range(self.nbeads):
+            R = self.R[b]
+            # back from i-PI's upper-triangular frame to the physical one
+            f = f_all[b] @ R.T
+            vir = R @ symmetric_virial(virs[b]) @ R.T
+            h = self.F[b] @ geop.ref_cells_vc[b]
+            g[b] = frechet_forces(
+                f,
+                vir,
+                h,
+                geop.ref_cells_vc[b],
+                self.pressure,
+                self.ecf,
+                hydrostatic=self.hydrostatic,
+            ).flatten()
+        return g
+
+    def enthalpies(self):
+        """Enthalpy and volume of every bead."""
+        volumes = np.array([abs(np.linalg.det(c.h)) for c in self.bead_cells])
+        return dstrip(self.forces.pots) + self.pressure * volumes, volumes
+
+    def check_convergence(self, g):
+        """Freezes the beads whose largest generalized force is below the
+        force tolerance, logs the state of every bead, and returns True once
+        all of them are converged."""
+
+        fmax = np.amax(np.linalg.norm(g.reshape(self.nbeads, -1, 3), axis=2), axis=1)
+        enthalpies, volumes = self.enthalpies()
+
+        newly = self.active & (fmax < self.tolerances["force"])
+        for k in np.where(newly)[0]:
+            info(" @GEOP: bead %d converged" % k, verbosity.debug)
+        self.active[newly] = False
+
+        info("@GEOP", verbosity.medium)
+        for b in range(self.nbeads):
+            info(
+                "   bead %4d  H %18.10e  V %14.6e  max gen. force %e%s"
+                % (
+                    b,
+                    enthalpies[b],
+                    volumes[b],
+                    fmax[b],
+                    "" if self.active[b] else "  (converged)",
+                ),
+                verbosity.medium,
+            )
+        info(
+            "   %d/%d beads converged, max gen. force %e  Tolerance %e"
+            % (
+                np.sum(~self.active),
+                self.nbeads,
+                np.amax(fmax),
+                self.tolerances["force"],
+            ),
+            verbosity.medium,
+        )
+
+        if not self.active.any():
+            self.converged = True
+        return self.converged
+
+
+class VCLBFGSOptimizer(VCOptimizer):
+    """Variable-cell L-BFGS (mode="vc_lbfgs"), see VCOptimizer.
+
+    The step is the one of ASE's LBFGS without line search: a two-loop
+    recursion with a constant initial inverse Hessian 1/alpha, scaled down so
+    that no atom or cell row moves by more than maxstep. With the same alpha,
+    maxstep, memory and force tolerance, a single-bead run follows ASE's
+    iterates step by step. Each bead keeps its own history, checkpointed with
+    the previous coordinates and forces (qlist/glist, old_pos/old_force).
+    """
+
+    def bind(self, geop):
+        super(VCLBFGSOptimizer, self).bind(geop)
+        self.memory = geop.corrections
+        mem = self.memory
+        self.restart_arrays = [
+            ("old_x", lambda nb, nd: (nb, nd)),
+            ("old_f", lambda nb, nd: (nb, nd)),
+            ("qlist", lambda nb, nd: (nb, mem, nd)),
+            ("glist", lambda nb, nd: (nb, mem, nd)),
+        ]
+        self.alpha = geop.alpha_vc
+        if self.alpha <= 0.0:
+            # ASE's default
+            self.alpha = unit_to_internal("hessian", "ev/ang^2", 70.0)
+        self.restore_or_reset()
+        # pairs are stored oldest first, and a stored pair is never zero
+        self.npairs = np.count_nonzero(np.any(geop.qlist != 0.0, axis=2), axis=1)
+        # the first step of a bead has no previous point to update from
+        self.has_prev = np.any(geop.old_f != 0.0, axis=1)
+
+    def reset(self):
+        super(VCLBFGSOptimizer, self).reset()
+        self.npairs = np.zeros(self.nbeads, dtype=int)
+        self.has_prev = np.zeros(self.nbeads, dtype=bool)
+
+    def step(self, step=None):
+        """One L-BFGS step for every bead that has not converged yet."""
+
+        self.qtime = -time.time()
+        info("\nMD STEP %d" % step, verbosity.debug)
+        geop = self.geop
+
+        # this is where the batched force evaluation happens
+        g = self.generalized_forces()
+        if self.check_convergence(g):
+            self.qtime += time.time()
+            return
+
+        for b in np.where(self.active)[0]:
+            x = geop.x_vc[b]
+            # update the history with the last step, as ASE's LBFGS.update()
+            if self.has_prev[b]:
+                s = x - geop.old_x[b]
+                y = geop.old_f[b] - g[b]
+                if self.npairs[b] == self.memory:
+                    geop.qlist[b, :-1] = geop.qlist[b, 1:].copy()
+                    geop.glist[b, :-1] = geop.glist[b, 1:].copy()
+                    self.npairs[b] -= 1
+                geop.qlist[b, self.npairs[b]] = s
+                geop.glist[b, self.npairs[b]] = y
+                self.npairs[b] += 1
+
+            # two-loop recursion, as ASE's LBFGSMethod.compute_step()
+            n = self.npairs[b]
+            sl = geop.qlist[b, :n]
+            yl = geop.glist[b, :n]
+            rho = 1.0 / np.einsum("ij,ij->i", yl, sl)
+            a = np.zeros(n)
+            v = -g[b]
+            for i in range(n - 1, -1, -1):
+                a[i] = rho[i] * np.dot(sl[i], v)
+                v = v - a[i] * yl[i]
+            z = v / self.alpha
+            for i in range(n):
+                beta = rho[i] * np.dot(yl[i], z)
+                z = z + sl[i] * (a[i] - beta)
+            dr = -z
+
+            # no row (atom or cell vector) moves by more than maxstep
+            longest = np.amax(np.linalg.norm(dr.reshape(-1, 3), axis=1))
+            if longest >= self.maxstep:
+                dr *= self.maxstep / longest
+
+            geop.old_x[b] = x
+            geop.old_f[b] = g[b]
+            self.has_prev[b] = True
+            geop.x_vc[b] = x + dr
+
+        self._set_structures()
+        self.qtime += time.time()
+
+
+class VCCGRPOptimizer(VCOptimizer):
+    """Variable-cell conjugate gradient (mode="vc_cg_rp"), see VCOptimizer.
+
+    CGRPOptimizer on the generalized coordinates: a Polak-Ribiere direction
+    per bead, and the batched approximate line search min_approx_batch on the
+    enthalpy of each bead, with an adaptive per-bead trial step seeded from
+    ls_options["step"]. The trial step along the unit direction is capped by
+    maxstep_vc rather than by biggest_step, which is far too large for a cell.
+
+    The convergence test is that of vc_lbfgs, not that of cg_rp, so the two
+    modes stop at the same point and their relaxed structures can be compared
+    directly. The previous forces and directions are checkpointed
+    (old_force/old_direction); the adapted trial steps are not, as in cg_rp,
+    and restart from ls_options["step"].
+    """
+
+    ls_growth = CGRPOptimizer.ls_growth
+    ls_floor = CGRPOptimizer.ls_floor
+
+    def bind(self, geop):
+        super(VCCGRPOptimizer, self).bind(geop)
+        self.restart_arrays = [
+            ("old_f", lambda nb, nd: (nb, nd)),
+            ("d", lambda nb, nd: (nb, nd)),
+        ]
+        self.ls_options = geop.ls_options
+        self.fcount = 0
+        self.restore_or_reset()
+        self.has_prev = np.any(geop.old_f != 0.0, axis=1)
+        self.alam = np.full(self.nbeads, self.ls_options["step"], dtype=float)
+
+    def reset(self):
+        super(VCCGRPOptimizer, self).reset()
+        self.has_prev = np.zeros(self.nbeads, dtype=bool)
+        self.alam = np.full(self.nbeads, self.ls_options["step"], dtype=float)
+
+    def fdf(self, x):
+        """Enthalpy and its gradient of every bead at coordinates x, for the
+        line search. The trial structures are put into the real beads and
+        cells, so that the force calls stay batched over the whole ring."""
+        self.fcount += 1
+        self.geop.x_vc[:] = x
+        self._set_structures()
+        return self.enthalpies()[0], -self.generalized_forces()
+
+    def step(self, step=None):
+        """One Polak-Ribiere CG iteration, independently per bead."""
+
+        self.qtime = -time.time()
+        info("\nMD STEP %d" % step, verbosity.debug)
+        geop = self.geop
+
+        gradf1 = self.generalized_forces()
+        if self.check_convergence(gradf1):
+            self.qtime += time.time()
+            return
+
+        # Polak-Ribiere direction, steepest descent on a bead's first step
+        dq1 = gradf1.copy()
+        prev = self.has_prev
+        if np.any(prev):
+            gradf0 = geop.old_f[prev]
+            num = np.einsum("bi,bi->b", gradf1[prev] - gradf0, gradf1[prev])
+            den = np.einsum("bi,bi->b", gradf0, gradf0)
+            beta = np.maximum(
+                0.0, np.divide(num, den, out=np.zeros_like(num), where=den > 0)
+            )
+            dq1[prev] = gradf1[prev] + beta[:, None] * geop.d[prev]
+            # fall back to steepest descent for any bead whose CG direction
+            # points uphill, which no step length fixes
+            uphill = np.einsum("bi,bi->b", dq1, gradf1) <= 0.0
+            dq1[uphill] = gradf1[uphill]
+        geop.d[:] = dq1
+        geop.old_f[:] = gradf1
+        self.has_prev[:] = True
+
+        norms = np.linalg.norm(dq1, axis=1, keepdims=True)
+        d0 = np.divide(dq1, norms, out=np.zeros_like(dq1), where=norms > 1e-30)
+        # converged beads get a zero direction, which the line search accepts
+        # on its first trial
+        d0[~self.active] = 0.0
+
+        x0 = geop.x_vc.copy()
+        f0 = self.enthalpies()[0]
+        x_new, f_new, g_new, alam_used, ntrial = min_approx_batch(
+            self.fdf,
+            x0,
+            (f0, -gradf1),
+            d0,
+            self.maxstep,
+            self.ls_options["tolerance"] * self.tolerances["energy"],
+            self.ls_options["iter"],
+            init_alam=self.alam,
+        )
+        info("   Number of force calls: %d" % self.fcount)
+        info(
+            "   line search trials per bead: mean %.2f, max %d"
+            % (ntrial.mean(), ntrial.max()),
+            verbosity.medium,
+        )
+        self.fcount = 0
+
+        # adapt the per-bead trial step as CGRPOptimizer does
+        accepted_first = (ntrial == 1) & (alam_used > 0.0)
+        next_alam = np.where(alam_used > 0.0, alam_used, 0.1 * self.alam)
+        next_alam[accepted_first] *= self.ls_growth
+        self.alam = np.clip(next_alam, self.ls_floor, self.maxstep)
+
+        # the line search may have reverted some beads to x0 after its last
+        # evaluation; only then do the structures have to be set again, which
+        # costs one more batched force call at the next step
+        if not np.array_equal(x_new, geop.x_vc):
+            geop.x_vc[:] = x_new
+            self._set_structures()
+        self.qtime += time.time()

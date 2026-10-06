@@ -1,0 +1,52 @@
+<!--
+  Variable-cell relaxation of a ring of four independent argon crystals at
+  1 GPa, each bead relaxing its atoms and its own cell (vc_lbfgs).
+
+  Beads 0-1 start from strained fcc, beads 2-3 from strained hcp, and each
+  starts in the cell of its own frame in structures/start_ring.xyz. The
+  ring-polymer springs play no role: every bead minimizes its own enthalpy
+  U + P V. The fcc beads end in a cubic cell and the hcp beads in an
+  orthorhombic one, at nearly the same volume.
+
+  The Lennard-Jones forces come from ASE's calculator through a socket client
+  (run_ase.py); start everything with ./run.sh, which only needs ASE. The
+  optimizer follows ASE's LBFGS on a FrechetCellFilter with the same defaults,
+  so compare_ase.py can check every bead against a plain ASE run.
+-->
+<simulation mode="static" verbosity="medium">
+  <output prefix='vc'>
+    <properties stride='1' filename='out'> [ step, bead_potentials{electronvolt}, bead_volumes ] </properties>
+    <trajectory filename='pos' stride='1' format='xyz' cell_units='angstrom'> positions{angstrom} </trajectory>
+    <checkpoint stride='50'/>
+  </output>
+  <prng>
+    <seed>31415</seed>
+  </prng>
+  <total_steps>200</total_steps>
+  <ffsocket mode='unix' name='lj' pbc='False'>
+    <address>vc_ar</address>
+    <latency>0.0001</latency>
+  </ffsocket>
+  <system>
+    <!-- one frame per bead, and each bead gets the cell of its frame -->
+    <initialize nbeads='4'>
+      <file mode='ase'> structures/start_ring.xyz </file>
+    </initialize>
+    <forces>
+      <force forcefield='lj'/>
+    </forces>
+    <motion mode='minimize'>
+      <optimizer mode='vc_lbfgs'>
+        <pressure units='gigapascal'> 1 </pressure>
+        <!-- ASE's default LBFGS memory; i-PI's default for lbfgs is 6 -->
+        <corrections_lbfgs> 100 </corrections_lbfgs>
+        <!-- vc_lbfgs only uses the force tolerance: here fmax = 1e-3 eV/A -->
+        <tolerances>
+          <energy> 1e-7 </energy>
+          <force units='ev/ang'> 1e-3 </force>
+          <position> 1e-3 </position>
+        </tolerances>
+      </optimizer>
+    </motion>
+  </system>
+</simulation>
