@@ -82,6 +82,17 @@ class InputRPQA(InputDictionary):
                 "column per bead) and rpqa_inherent.pos_*.xyz (one frame per event).",
             },
         ),
+        "reset_momenta": (
+            InputValue,
+            {
+                "dtype": bool,
+                "default": False,
+                "help": "Whether to set every bead momentum to zero after each pinning "
+                "event, so that the dynamics restarts from rest and the thermostat "
+                "heats it back up, as the old scripted workflow did by restarting "
+                "i-PI from positions only. By default the momenta are kept.",
+            },
+        ),
         "pinned_bead": (
             InputArray,
             {
@@ -117,6 +128,7 @@ class InputRPQA(InputDictionary):
         self.max_relax_steps.store(rpqa.max_relax_steps)
         self.pinfile.store(rpqa.pinfile)
         self.inherent_data.store(rpqa.inherent_data)
+        self.reset_momenta.store(rpqa.reset_momenta)
         self.pinned_bead.store(rpqa.pinned_bead)
         # the owned optimizers are per system and identically configured, so
         # the first one carries the options; before bind there is none yet

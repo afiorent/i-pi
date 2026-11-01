@@ -61,6 +61,7 @@ class RPQA(Smotion):
         max_relax_steps: Safety cap on the optimizer iterations per event.
         pinfile: Where the pinning history is logged.
         inherent_data: Whether to save the inherent structures and their energies.
+        reset_momenta: Whether the momenta are zeroed after each pinning event.
         geop: One owned GeopMotion per system, used for the relaxations.
         pinned_bead: The currently pinned replica of each system, -1 if none.
     """
@@ -72,6 +73,7 @@ class RPQA(Smotion):
         max_relax_steps=5000,
         pinfile="rpqa_pin",
         inherent_data=False,
+        reset_momenta=False,
         optimizer=None,
         pinned_bead=None,
     ):
@@ -85,6 +87,8 @@ class RPQA(Smotion):
            pinfile: Name of the pinning log.
            inherent_data: If True, save the relaxed configuration of every bead
               at each pinning event, along with its potential energy.
+           reset_momenta: If True, zero every bead momentum after each pinning
+              event, so the dynamics restarts from rest.
            optimizer: A dict of GeopMotion options, as produced by InputGeop.
            pinned_bead: Restart state -- the pinned replica of each system.
         """
@@ -103,6 +107,7 @@ class RPQA(Smotion):
         self.max_relax_steps = int(max_relax_steps)
         self.pinfile = pinfile
         self.inherent_data = bool(inherent_data)
+        self.reset_momenta = bool(reset_momenta)
 
         if optimizer is None:
             optimizer = {}
@@ -353,6 +358,11 @@ class RPQA(Smotion):
             s.beads.q[:] = q_new
 
             self._pin(isys, k)
+
+            # The old scripted workflow restarted i-PI from positions only, so
+            # every interval began from rest; kept as an option to compare.
+            if self.reset_momenta:
+                s.beads.p[:] = 0.0
 
             # The pinning is not a physical move, so its energy goes to the
             # ensemble's "external" reservoir and the conserved quantity stays
