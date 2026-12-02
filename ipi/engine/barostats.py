@@ -253,8 +253,9 @@ class Barostat:
         for b in range(self.beads.nbeads):
             for i in range(3):
                 for j in range(i, 3):
+                    # force index first, see Barostat.kstress_mts
                     kst[i, j] -= np.dot(
-                        q[b, i:na3:3] - qc[i:na3:3], fall[b, j:na3:3] + ball[b, j:na3:3]
+                        fall[b, i:na3:3] + ball[b, i:na3:3], q[b, j:na3:3] - qc[j:na3:3]
                     )
 
         # NOTE: In order to have a well-defined conserved quantity, the Nf kT term in the
@@ -286,8 +287,9 @@ class Barostat:
         for b in range(self.beads.nbeads):
             for i in range(3):
                 for j in range(i, 3):
+                    # force index first, see Barostat.kstress_mts
                     kst[i, j] -= np.dot(
-                        q[b, i:na3:3] - qc[i:na3:3], fall[b, j:na3:3] + ball[b, j:na3:3]
+                        fall[b, i:na3:3] + ball[b, i:na3:3], q[b, j:na3:3] - qc[j:na3:3]
                     )
 
         if level == self.nmtslevels - 1:
@@ -310,11 +312,15 @@ class Barostat:
         qqc = (dstrip(beads.q) - dstrip(beads.qc)).reshape(-1, 3)
         fall = fall.reshape(-1, 3)
 
-        kst = -noddot(qqc.T, fall)
-        # kst = np.zeros((3,3))
-        # kst[0] = -noddot(qqc[:,0], fall)
-        # kst[1,1:] = -noddot(qqc[:,1], fall[:,1:])
-        # kst[2,2] = -noddot(qqc[:,2], fall[:,2])
+        # Force index first, as in the force virial (sum_k f_k,i r_k,j). The
+        # barostat strains the centroids as x_i -> eps_ij x_j, so the work
+        # conjugate to eps_ij is sum f_i (q - qc)_j. The transpose has the same
+        # diagonal and trace, but its antisymmetric part has the opposite sign,
+        # and the flexible barostat keeps only the upper triangle (np.triu), so
+        # it would get wrong shear forces. That part grows with the size of the
+        # ring polymer: negligible for heavy atoms at lambdaqkin = 1, large for
+        # delocalized rings, where the conserved quantity then drifts.
+        kst = -noddot(fall.T, qqc)
 
         if level == self.nmtslevels - 1:
             pc = dstrip(beads.pc).reshape(-1, 3)
@@ -342,7 +348,8 @@ class Barostat:
         for b in range(self.beads.nbeads):
             for i in range(3):
                 for j in range(i, 3):
-                    kst[i, j] -= np.dot(q[b, i:na3:3] - qc[i:na3:3], fall[b, j:na3:3])
+                    # force index first, see Barostat.kstress_mts
+                    kst[i, j] -= np.dot(fall[b, i:na3:3], q[b, j:na3:3] - qc[j:na3:3])
         return kst
 
     def get_stress(self):

@@ -105,21 +105,29 @@ class InitFile(InitBase):
 
 
 def init_file(
-    mode, filename, dimension="length", units="automatic", cell_units="automatic"
+    mode,
+    filename,
+    dimension="length",
+    units="automatic",
+    cell_units="automatic",
+    all_cells=False,
 ):
     """Reads a @mode file and returns the data contained in it.
 
     Args:
        mode: Type of file that should be read.
        filename: A string giving the name of the pdb file to be read from.
+       all_cells: If True, return the cells of all frames rather than the last.
 
     Returns:
        A list of Atoms objects as read from each frame of the pdb file, and
-       a Cell object as read from the final pdb frame.
+       a Cell object as read from the final pdb frame (or a list with the Cell
+       of every frame, if all_cells is True).
     """
 
     rfile = open(filename, "r")
     ratoms = []
+    rcells = []
 
     info(
         " @init_file: Initializing from file %s. Dimension: %s, units: %s, cell_units: %s"
@@ -136,6 +144,9 @@ def init_file(
         except EOFError:
             break
         ratoms.append(ret["atoms"])
+        rcells.append(ret["cell"])
+    if all_cells:
+        return ratoms, rcells
     return ratoms, ret["cell"]  # if multiple frames, the last cell is returned
 
 
@@ -376,15 +387,26 @@ class Initializer:
                     rh = v.value.reshape((3, 3)) * unit_to_internal(
                         "length", v.units, 1.0
                     )
+                    # an explicit cell replaces any per-frame cells read before
+                    simul.init_bead_cells = None
                 elif v.mode == "chk":
                     rh = init_chk(v.value)[1].h
+                    simul.init_bead_cells = None
                 elif init_file(v.mode, v.value)[1].h.trace() == -3:
                     # In case the file do not contain any
                     # + cell parameters, the diagonal elements of the cell will be
                     # +set to -1 from the io_units and nothing is read here.
                     continue
                 else:
-                    rh = init_file(v.mode, v.value, cell_units=v.units)[1].h
+                    rcells = init_file(
+                        v.mode, v.value, cell_units=v.units, all_cells=True
+                    )[1]
+                    rh = rcells[-1].h
+                    # one frame per bead also gives each bead its own cell,
+                    # which is used if the beads relax their own boxes
+                    # (variable-cell optimization, see System.bind)
+                    if self.nbeads > 1 and len(rcells) == self.nbeads:
+                        simul.init_bead_cells = [c.h.copy() for c in rcells]
 
                 if fcell:
                     warning("Overwriting previous cell parameters", verbosity.low)

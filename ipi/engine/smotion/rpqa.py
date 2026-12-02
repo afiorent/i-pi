@@ -2,6 +2,8 @@
 
 Periodically interrupts the annealing dynamics to relax every bead, pin the
 replica sitting in the best minimum, and let the dynamics carry on around it.
+In enthalpy mode the relaxation also changes the cell, and the winner's cell
+becomes the cell of the whole system.
 """
 
 # This file is part of i-PI.
@@ -49,6 +51,15 @@ class RPQA(Smotion):
     where the dynamics left it, freeze it, and hand control back to the
     annealing dynamics for another interval.
 
+    In enthalpy mode the replicas compete on H = U + PV instead of U. At each
+    event every bead is relaxed in a cell of its own (vc_lbfgs or vc_cg_rp),
+    the one with the lowest enthalpy is pinned, its relaxed cell becomes the
+    cell of the system, and the other replicas are scaled into that cell
+    keeping their fractional coordinates. Between events the dynamics runs at
+    fixed cell, with all replicas sharing it, as the path integral requires.
+    The relaxation works on clones of the beads and forces, with one cell per
+    bead, so the dynamics never sees per-bead cells.
+
     The dynamics itself is *not* run from here -- it is the system's own
     <motion>, stepped by the main loop as usual, and typically a <multi> of
     <dynamics> and <qkin_ramp>. This class only owns the relaxation and the
@@ -62,6 +73,8 @@ class RPQA(Smotion):
         pinfile: Where the pinning history is logged.
         inherent_data: Whether to save the inherent structures and their energies.
         geop: One owned GeopMotion per system, used for the relaxations.
+        rpqa_mode: "energy" or "enthalpy", what the replicas compete on.
+        pressure: The external pressure of enthalpy mode.
         pinned_bead: The currently pinned replica of each system, -1 if none.
     """
 
@@ -74,6 +87,8 @@ class RPQA(Smotion):
         inherent_data=False,
         optimizer=None,
         pinned_bead=None,
+        mode="energy",
+        pressure=0.0,
     ):
         """Initialises RPQA.
 
@@ -87,6 +102,10 @@ class RPQA(Smotion):
               at each pinning event, along with its potential energy.
            optimizer: A dict of GeopMotion options, as produced by InputGeop.
            pinned_bead: Restart state -- the pinned replica of each system.
+           mode: "energy" (fixed-cell relaxations, pin the lowest U) or
+              "enthalpy" (variable-cell relaxations, pin the lowest U + PV and
+              adopt its cell).
+           pressure: The external pressure of enthalpy mode.
         """
 
         super(RPQA, self).__init__()
@@ -113,6 +132,25 @@ class RPQA(Smotion):
         # reports finished, so we would be shut out of our own workflow.
         self.optimizer_options["exit_on_convergence"] = False
 
+        if mode not in ("energy", "enthalpy"):
+            raise ValueError("RPQA mode must be 'energy' or 'enthalpy', not %r" % mode)
+        self.rpqa_mode = mode
+        self.pressure = float(pressure)
+        variable_cell = self.optimizer_options.get("mode", "lbfgs").startswith("vc_")
+        if mode == "enthalpy" and not variable_cell:
+            raise ValueError(
+                "RPQA in enthalpy mode relaxes the cell too: set <optimizer "
+                "mode='vc_lbfgs'> or <optimizer mode='vc_cg_rp'>."
+            )
+        if mode == "energy" and variable_cell:
+            raise ValueError(
+                "A variable-cell optimizer changes the cells of the replicas, which "
+                "only <rpqa mode='enthalpy'> takes into account."
+            )
+        if mode == "enthalpy":
+            # the pressure is the RPQA one, whatever the optimizer block says
+            self.optimizer_options["pressure"] = self.pressure
+
         if pinned_bead is None:
             self.pinned_bead = np.zeros(0, int)
         else:
@@ -132,6 +170,10 @@ class RPQA(Smotion):
 
         self.dynamics = []
         self.geop = []
+        # clones for the variable-cell relaxations of enthalpy mode
+        self.relax_beads = []
+        self.relax_cells = []
+        self.relax_forces = []
         for s in self.syslist:
             if s.beads.nbeads == 1:
                 raise ValueError(
@@ -177,10 +219,29 @@ class RPQA(Smotion):
                 fixatoms_dof=dyn.fixatoms_dof,
                 **self.optimizer_options,
             )
-            # Binding a second motion to the system is safe: the optimizer
-            # works on its own clones of the beads and forces, and only writes
-            # back through beads.q / transfer_forces.
-            geop.bind(s.ensemble, s.beads, s.nm, s.cell, s.forces, self.prng, omaker)
+            if self.rpqa_mode == "enthalpy":
+                if len(dyn.fixatoms_dof) > 0:
+                    raise ValueError(
+                        "RPQA in enthalpy mode does not support fixatoms: the "
+                        "variable-cell optimizers cannot hold atoms fixed."
+                    )
+                # The dynamics keeps one cell for all replicas, so the
+                # relaxation gets its own beads and forces, with one cell per
+                # bead. They are loaded from the system before every relaxation.
+                dbeads = s.beads.clone()
+                dcells = [s.cell.clone() for b in range(s.beads.nbeads)]
+                dforces = s.forces.clone(dbeads, s.cell, bead_cells=dcells)
+                self.relax_beads.append(dbeads)
+                self.relax_cells.append(dcells)
+                self.relax_forces.append(dforces)
+                geop.bind(s.ensemble, dbeads, s.nm, s.cell, dforces, self.prng, omaker)
+            else:
+                # Binding a second motion to the system is safe: the optimizer
+                # works on its own clones of the beads and forces, and only
+                # writes back through beads.q / transfer_forces.
+                geop.bind(
+                    s.ensemble, s.beads, s.nm, s.cell, s.forces, self.prng, omaker
+                )
             self.geop.append(geop)
 
         # restores the constraint of a run resumed from a checkpoint
@@ -190,10 +251,16 @@ class RPQA(Smotion):
 
         self.pf = self.output_maker.get_output(self.pinfile)
         if self.output_maker.f_start:  # a fresh run, not a resumed one
-            self.pf.write(
-                "#     step  sys  bead   potential/eV        spread/eV"
-                "   relaxsteps      lambdaqkin\n"
-            )
+            if self.rpqa_mode == "enthalpy":
+                self.pf.write(
+                    "#     step  sys  bead    enthalpy/eV    potential/eV"
+                    "     volume/A^3  spread(H)/eV   relaxsteps      lambdaqkin\n"
+                )
+            else:
+                self.pf.write(
+                    "#     step  sys  bead   potential/eV        spread/eV"
+                    "   relaxsteps      lambdaqkin\n"
+                )
             self.pf.force_flush()
 
         self._bind_inherent()
@@ -227,35 +294,51 @@ class RPQA(Smotion):
 
         self.ifile = self.output_maker.get_output("rpqa_inherent.out")
         if self.output_maker.f_start:
+            quantity = "enthalpy" if self.rpqa_mode == "enthalpy" else "potential"
             self.ifile.write(
                 "# RPQA inherent structures: the relaxed configuration of every bead at\n"
                 "# each pinning event. Positions are in the companion .pos_*.xyz files,\n"
-                "# one frame per event.\n"
-                "#     step  sys  pinned   potential/eV of bead 0, 1, ... in order\n"
+                "# one frame per event%s.\n"
+                "#     step  sys  pinned   %s/eV of bead 0, 1, ... in order\n"
+                % (
+                    (
+                        ", each in its own relaxed cell"
+                        if self.rpqa_mode == "enthalpy"
+                        else ""
+                    ),
+                    quantity,
+                )
             )
             self.ifile.force_flush()
 
-    def _write_inherent(self, isys, step, pots, k):
+    def _write_inherent(self, isys, step, pots, k, beads=None, cells=None):
         """Saves the relaxed structures and energies of one pinning event.
 
         Must be called while the beads still hold the relaxed positions, i.e.
-        before the pre-relax configuration is put back.
+        before the pre-relax configuration is put back. In enthalpy mode, pots
+        are the enthalpies, and beads and cells are the relaxation's clones,
+        each bead with its own cell.
         """
 
         s = self.syslist[isys]
+        if beads is None:
+            beads = s.beads
+        if cells is None:
+            cells = [s.cell] * s.beads.nbeads
+        quantity = "Enthalpy" if self.rpqa_mode == "enthalpy" else "Potential"
         pots_ev = [unit_to_user("energy", "electronvolt", p) for p in pots]
 
         for b in range(s.beads.nbeads):
             io.print_file(
                 "xyz",
-                s.beads[b],
-                s.cell,
+                beads[b],
+                cells[b],
                 self.ipos[isys][b],
                 # the trailing space matters: print_file appends the key and
                 # units to whatever it is given
                 title=(
-                    "RPQA inherent  Step:  %10d  Bead:   %5d  Potential: %15.8e eV%s "
-                    % (step, b, pots_ev[b], "  PINNED" if b == k else "")
+                    "RPQA inherent  Step:  %10d  Bead:   %5d  %s: %15.8e eV%s "
+                    % (step, b, quantity, pots_ev[b], "  PINNED" if b == k else "")
                 ),
                 key="positions",
                 dimension="length",
@@ -303,6 +386,14 @@ class RPQA(Smotion):
         """Minimizes every bead, returning the number of iterations used."""
 
         geop = self.geop[isys]
+        if self.rpqa_mode == "enthalpy":
+            # every relaxation starts from the system as the dynamics left it,
+            # all beads in the system cell; reset() takes these cells as the
+            # reference of the cell deformation
+            s = self.syslist[isys]
+            self.relax_beads[isys].q[:] = dstrip(s.beads.q)
+            for c in self.relax_cells[isys]:
+                c.h = dstrip(s.cell.h).copy()
         geop.reset()
 
         for i in range(self.max_relax_steps):
@@ -331,6 +422,9 @@ class RPQA(Smotion):
         t_start = time.time()
 
         for isys, s in enumerate(self.syslist):
+            if self.rpqa_mode == "enthalpy":
+                self._enthalpy_event(isys, step)
+                continue
             # The relaxation moves the beads, so the pre-relax configuration
             # has to be kept: everything except the winning replica is put back.
             q0 = dstrip(s.beads.q).copy()
@@ -383,4 +477,88 @@ class RPQA(Smotion):
         info(
             "# RPQA pinning evaluated in %f sec." % (time.time() - t_start),
             verbosity.debug,
+        )
+
+    def _enthalpy_event(self, isys, step):
+        """One pinning event of enthalpy mode for system isys.
+
+        Relaxes every bead in a cell of its own, pins the one with the lowest
+        enthalpy, makes its relaxed cell the system cell, and scales the other
+        replicas into that cell, keeping their fractional coordinates.
+        """
+
+        s = self.syslist[isys]
+        dbeads, dcells, dforces = (
+            self.relax_beads[isys],
+            self.relax_cells[isys],
+            self.relax_forces[isys],
+        )
+        q0 = dstrip(s.beads.q).copy()
+        h_old = dstrip(s.cell.h).copy()
+        econs0 = s.ensemble.econs
+
+        nrelax = self._relax(isys)
+
+        pots = dstrip(dforces.pots).copy()
+        volumes = np.array([abs(np.linalg.det(dstrip(c.h))) for c in dcells])
+        enthalpies = pots + self.pressure * volumes
+        k = int(np.argmin(enthalpies))
+
+        if self.inherent_data:
+            self._write_inherent(isys, step, enthalpies, k, beads=dbeads, cells=dcells)
+
+        # The winner's cell becomes the cell of every replica. The others go
+        # back to where the dynamics left them, mapped affinely into the new
+        # cell (same fractional coordinates), so the ring polymer keeps its
+        # shape relative to the box; the winner keeps its relaxed minimum.
+        h_new = dstrip(dcells[k].h).copy()
+        strain = h_new @ np.linalg.inv(h_old)
+        q_new = (q0.reshape(s.beads.nbeads, -1, 3) @ strain.T).reshape(q0.shape)
+        q_new[k] = dstrip(dbeads.q)[k]
+        s.cell.h = h_new
+        s.beads.q[:] = q_new
+
+        self._pin(isys, k)
+
+        # As in energy mode, the event is not a physical move: its energy goes
+        # to the ensemble's reservoir, so the conserved quantity is continuous.
+        s.ensemble.eens += econs0 - s.ensemble.econs
+
+        # The relaxation state is rebuilt by reset() at the next event; drop it
+        # so checkpoints do not carry the optimizer's history.
+        geop = self.geop[isys]
+        for name in ("x_vc", "ref_cells_vc", "old_x", "old_f", "qlist", "glist", "d"):
+            if hasattr(geop, name):
+                setattr(geop, name, np.zeros(0, float))
+
+        info(
+            "@RPQA: step %d, system %d: pinned bead %d at H = %f, V = %f, "
+            "spread %e, %d relaxation steps"
+            % (
+                step,
+                isys,
+                k,
+                enthalpies[k],
+                volumes[k],
+                enthalpies.max() - enthalpies.min(),
+                nrelax,
+            ),
+            verbosity.medium,
+        )
+
+        self.pf.write(
+            "% 10d % 5d % 5d %15.8e %15.8e %15.8e %13.6e % 8d %15.8e\n"
+            % (
+                step,
+                isys,
+                k,
+                unit_to_user("energy", "electronvolt", enthalpies[k]),
+                unit_to_user("energy", "electronvolt", pots[k]),
+                unit_to_user("volume", "angstrom3", volumes[k]),
+                unit_to_user(
+                    "energy", "electronvolt", enthalpies.max() - enthalpies.min()
+                ),
+                nrelax,
+                s.ensemble.lambdaqkin,
+            )
         )

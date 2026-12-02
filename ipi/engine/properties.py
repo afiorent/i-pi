@@ -268,22 +268,41 @@ class Properties:
             "volume": {
                 "dimension": "volume",
                 "help": "The volume of the cell box.",
-                "func": (lambda: self.cell.V),
+                "longhelp": """The volume of the cell box. When each bead has its own cell (variable-cell
+                      optimization), the optional argument 'bead' gives the volume of that bead's cell.""",
+                "func": (lambda bead="": self.get_cell(bead).V),
+            },
+            "bead_volumes": {
+                "dimension": "volume",
+                "help": "The volume of each bead's cell box.",
+                "longhelp": """The volume of each bead's cell box. All equal to the system volume
+                      unless each bead has its own cell (variable-cell optimization).""",
+                "size": "nbeads",
+                "func": (
+                    lambda: np.array(
+                        [self.get_cell(b).V for b in range(self.beads.nbeads)]
+                    )
+                ),
             },
             "cell_h": {
                 "dimension": "length",
                 "help": "The simulation cell as a matrix. Returns the 6 non-zero components in the form [xx, yy, zz, xy, xz, yz].",
+                "longhelp": """The simulation cell as a matrix. Returns the 6 non-zero components in the form
+                      [xx, yy, zz, xy, xz, yz]. When each bead has its own cell (variable-cell optimization), the
+                      optional argument 'bead' gives that bead's cell.""",
                 "size": 6,
-                "func": (lambda: self.tensor2vec(self.cell.h)),
+                "func": (lambda bead="": self.tensor2vec(self.get_cell(bead).h)),
             },
             "cell_abcABC": {
                 "dimension": "undefined",
                 "help": "The lengths of the cell vectors and the angles between them in degrees as a list of the form [a, b, c, A, B, C]",
                 "longhelp": """The lengths of the cell vectors and the angles between them in degrees as a list of the
                       form [a, b, c, A, B, C], where A is the angle between the sides of length b and c in degrees, and B and C
-                      are defined similarly. Since the output mixes different units, a, b and c can only be output in bohr.""",
+                      are defined similarly. Since the output mixes different units, a, b and c can only be output in bohr.
+                      When each bead has its own cell (variable-cell optimization), the optional argument 'bead' gives
+                      that bead's cell.""",
                 "size": 6,
-                "func": (lambda: np.asarray(h2abc_deg(self.cell.h))),
+                "func": (lambda bead="": np.asarray(h2abc_deg(self.get_cell(bead).h))),
             },
             "Efield": {
                 "dimension": "electric-field",
@@ -997,6 +1016,7 @@ class Properties:
         )  # lock to avoid concurrent access and messing up with dbeads
 
         self.property_dict["bead_potentials"]["size"] = self.beads.nbeads
+        self.property_dict["bead_volumes"]["size"] = self.beads.nbeads
         # self.properties_init()  # Initialize the properties here so that all
         # +all variables are accessible (for example to set
         # +the size of the hamiltonian_weights).
@@ -1601,6 +1621,17 @@ class Properties:
         eda = float(dipole @ Efield)
         return eda
 
+    def get_cell(self, bead=""):
+        """Returns the cell of a bead, or the system cell.
+
+        Beads only have cells of their own in variable-cell optimization; in
+        every other case, and when no bead is given, this is the system cell.
+        """
+        bead_cells = self.forces.bead_cells
+        if bead_cells is None or bead == "" or int(bead) < 0:
+            return self.cell
+        return bead_cells[int(bead)]
+
     def get_pot(self, atom="", bead="-1", nm="", return_count=False):
         """Calculates the physical system potential energy."""
         if bead == "" or int(bead) < 0:
@@ -1927,7 +1958,8 @@ class Properties:
         for b in range(self.beads.nbeads):
             for i in range(3):
                 for j in range(i, 3):
-                    kst[i, j] -= np.dot(q[b, i:na3:3] - qc[i:na3:3], fall[b, j:na3:3])
+                    # force index first, see Barostat.kstress_mts
+                    kst[i, j] -= np.dot(fall[b, i:na3:3], q[b, j:na3:3] - qc[j:na3:3])
 
         # return the CV estimator MULTIPLIED BY NBEADS -- again for consistency with the virial, kstress_MD, etc...
         for i in range(3):
@@ -1956,7 +1988,8 @@ class Properties:
         for b in range(self.beads.nbeads):
             for i in range(3):
                 for j in range(i, 3):
-                    kst[i, j] -= np.dot(q[b, i:na3:3] - qc[i:na3:3], fall[b, j:na3:3])
+                    # force index first, see Barostat.kstress_mts
+                    kst[i, j] -= np.dot(fall[b, i:na3:3], q[b, j:na3:3] - qc[j:na3:3])
 
         # return the CV estimator MULTIPLIED BY NBEADS -- again for consistency with the virial, kstress_MD, etc...
         for i in range(3):

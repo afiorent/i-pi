@@ -68,6 +68,8 @@ class System:
         self.beads = beads
         self.cell = cell
         self.nm = nm
+        # one Cell per bead, only when the motion relaxes each bead's box
+        self.bead_cells = None
 
         self.fcomp = fcomponents
         self.forces = Forces()
@@ -80,6 +82,23 @@ class System:
 
         self.simul = simul  # keeps a handle to the parent simulation object
 
+        # a variable-cell optimizer gives every bead its own box. With a single
+        # bead that box is the system cell itself, so every cell-dependent
+        # output keeps following the relaxation; with more beads the system
+        # cell stays as the reference the bead cells started from.
+        motions = getattr(self.motion, "mlist", [self.motion])
+        if any(getattr(m, "needs_bead_cells", False) for m in motions):
+            if self.beads.nbeads == 1:
+                self.bead_cells = [self.cell]
+            else:
+                self.bead_cells = [self.cell.clone() for b in range(self.beads.nbeads)]
+                # initialized from a file with one frame per bead: every bead
+                # starts in the cell of its own frame
+                for c, h in zip(
+                    self.bead_cells, getattr(self, "init_bead_cells", None) or []
+                ):
+                    c.h = h
+
         # binds important computation engines
         info(" @system.bind: Binding the forces ", verbosity.low)
         self.forces.bind(
@@ -89,6 +108,7 @@ class System:
             self.simul.fflist,
             open_paths=self.nm.open_paths,
             output_maker=simul.output_maker,
+            bead_cells=self.bead_cells,
         )
         self.nm.bind(self.ensemble, self.motion, beads=self.beads, forces=self.forces)
         self.ensemble.bind(
